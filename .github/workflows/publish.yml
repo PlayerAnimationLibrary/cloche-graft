@@ -1,0 +1,44 @@
+name: 'publish'
+on: [ 'workflow_dispatch' ]
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Branch
+        uses: actions/checkout@v7
+
+      - name: Restore gradle.properties
+        shell: bash
+        env:
+          MAVEN_TOKEN: ${{ secrets.MAVEN_TOKEN }}
+        run: |
+          if [ -n "${MAVEN_TOKEN}" ]; then
+            mkdir -p ~/.gradle/
+            echo "GRADLE_USER_HOME=${HOME}/.gradle" >> $GITHUB_ENV
+            echo "${MAVEN_TOKEN}" > ~/.gradle/gradle.properties
+          fi
+
+      - name: Setup Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: microsoft
+          java-version: 25
+
+      - name: Grant Execute Permission
+        run: chmod +x gradlew
+
+      # build runs the tests and plugin validation, so a failing build is never published
+      - name: Build and Publish
+        run: |
+          if [ -n "${CENTRAL_USERNAME}" ] && [ -n "${CENTRAL_PASSWORD}" ]; then
+            ./gradlew build publish publishAggregationToCentralPortal
+          else
+            ./gradlew build publish
+          fi
+        env:
+          MAVEN_PASSWORD: ${{ secrets.REDLANCE_PASSWORD }}
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}

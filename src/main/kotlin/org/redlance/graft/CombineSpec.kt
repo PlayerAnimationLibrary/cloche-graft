@@ -1,0 +1,276 @@
+package org.redlance.graft
+
+import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
+import earth.terrarium.cloche.api.target.FabricTarget
+import earth.terrarium.cloche.api.target.MinecraftTarget
+import earth.terrarium.cloche.api.target.NeoforgeTarget
+import org.gradle.api.Action
+import org.gradle.api.Project
+import org.gradle.api.Task
+import org.gradle.api.artifacts.Configuration
+import org.gradle.api.file.DuplicatesStrategy
+import org.gradle.api.file.RegularFile
+import org.gradle.api.provider.ListProperty
+import org.gradle.api.provider.MapProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.provider.Provider
+import org.gradle.api.tasks.TaskProvider
+import org.gradle.kotlin.dsl.register
+import org.redlance.graft.tasks.ConflictMode
+import org.redlance.graft.tasks.GraftMergeMetadataTask
+import org.redlance.graft.tasks.GraftValidateClassesTask
+import javax.inject.Inject
+
+/**
+ * Handle returned by `graft.combine(...)`, exposing generated tasks and the final JAR file provider
+ * (pointing to the Machete-optimized JAR when Machete is active, or the ShadowJar otherwise).
+ */
+class CombinedJarHandle internal constructor(
+    val name: String,
+    val validateTask: TaskProvider<GraftValidateClassesTask>,
+    val mergeMetadataTask: TaskProvider<GraftMergeMetadataTask>,
+    val shadowTask: TaskProvider<ShadowJar>,
+    val output: Provider<RegularFile>,
+)
+
+/**
+ * Configures a combined JAR built around `ShadowJar`, supporting any subset of Cloche targets
+ * (multi-loader within one version, multi-version within one loader, or full multi-version + multi-loader).
+ */
+abstract class CombineSpec @Inject constructor(
+    val name: String,
+    private val project: Project,
+    private val extension: GraftExtension,
+) {
+    abstract val archiveBaseName: Property<String>
+    abstract val attachToAssemble: Property<Boolean>
+    abstract val classConflictCheck: Property<ConflictMode>
+    abstract val mixinConflictCheck: Property<ConflictMode>
+    abstract val ignoreClassConflicts: ListProperty<String>
+    abstract val ignoreMixinConfigs: ListProperty<String>
+    abstract val fabricDependsOverrides: MapProperty<String, String>
+    abstract val neoforgeDependsOverrides: MapProperty<String, String>
+    abstract val optimizeEnabled: Property<Boolean>
+
+    private val selectedTargets = linkedSetOf<MinecraftTarget>()
+    private val bundleConfigs = mutableListOf<Configuration>()
+    private val shadowActions = mutableListOf<Action<ShadowJar>>()
+    private var optimizeConfigure: Action<Task>? = null
+
+    init {
+        archiveBaseName.convention("${project.name}-$name")
+        attachToAssemble.convention(true)
+        classConflictCheck.convention(ConflictMode.ERROR)
+        mixinConflictCheck.convention(ConflictMode.ERROR)
+        ignoreClassConflicts.convention(emptyList())
+        ignoreMixinConfigs.convention(emptyList())
+        fabricDependsOverrides.convention(emptyMap())
+        neoforgeDependsOverrides.convention(emptyMap())
+        optimizeEnabled.convention(true)
+    }
+
+    /** Includes all leaf targets registered under the given Minecraft version (e.g. `26.3:fabric` + `26.3:neoforge`). */
+    fun fromVersion(mcVersion: String) {
+        val targets = extension.targetsForVersion(mcVersion)
+        require(targets.isNotEmpty()) { "No Graft targets registered for Minecraft version '$mcVersion'" }
+        selectedTargets.addAll(targets)
+    }
+
+    /** Includes all leaf targets across multiple Minecraft versions (multi-version + multi-loader JAR). */
+    fun fromVersions(vararg mcVersions: String) {
+        mcVersions.forEach(::fromVersion)
+    }
+
+    /** Includes all leaf targets for a specific loader across all registered versions (e.g. `"fabric"` or `"neoforge"`). */
+    fun fromLoader(loader: String) {
+        val targets = extension.targetsForLoader(loader)
+        require(targets.isNotEmpty()) { "No Graft targets registered for loader '$loader'" }
+        selectedTargets.addAll(targets)
+    }
+
+    /** Includes all registered leaf targets across all versions and loaders. */
+    fun fromAllTargets() {
+        val targets = extension.allLeafTargets()
+        require(targets.isNotEmpty()) { "No Graft targets registered yet" }
+        selectedTargets.addAll(targets)
+    }
+
+    /** Includes specific Cloche [MinecraftTarget]s directly. */
+    fun from(vararg targets: MinecraftTarget) {
+        selectedTargets.addAll(targets)
+    }
+
+    /** Includes additional non-MC configurations (such as `commonModule` with shared subprojects) in the ShadowJar. */
+    fun bundle(vararg configurations: Configuration) {
+        bundleConfigs.addAll(configurations)
+    }
+
+    fun ignoreClassConflicts(vararg patterns: String) {
+        ignoreClassConflicts.addAll(*patterns)
+    }
+
+    fun ignoreMixinConfigs(vararg configNames: String) {
+        ignoreMixinConfigs.addAll(*configNames)
+    }
+
+    fun fabricDepends(vararg overrides: Pair<String, String>) {
+        overrides.forEach { (k, v) -> fabricDependsOverrides.put(k, v) }
+    }
+
+    fun fabricDepends(overrides: Map<String, String>) {
+        fabricDependsOverrides.putAll(overrides)
+    }
+
+    fun neoforgeDepends(vararg overrides: Pair<String, String>) {
+        overrides.forEach { (k, v) -> neoforgeDependsOverrides.put(k, v) }
+    }
+
+    fun neoforgeDepends(overrides: Map<String, String>) {
+        neoforgeDependsOverrides.putAll(overrides)
+    }
+
+    /** Direct customization of the underlying `ShadowJar` task (e.g. `relocate`, `exclude`, manifest attributes). */
+    fun shadow(action: Action<ShadowJar>) {
+        shadowActions.add(action)
+    }
+
+    /** Customizes Machete's `OptimizeJarsTask` when `org.redlance.dima_dencep.gradle.machete` is applied. */
+    fun optimize(action: Action<Task>) {
+        optimizeEnabled.set(true)
+        optimizeConfigure = action
+    }
+
+    internal fun register(): CombinedJarHandle {
+        require(selectedTargets.isNotEmpty()) {
+            "graft.combine(\"$name\") has no targets selected; call fromVersion(...), fromVersions(...), fromLoader(...), or from(...)."
+        }
+
+        val pascal = name.replace(Regex("[^A-Za-z0-9]+"), " ")
+            .trim()
+            .split(Regex("\\s+"))
+            .joinToString("") { part -> part.replaceFirstChar { it.uppercaseChar() } }
+
+        val fabricTargets = selectedTargets.filterIsInstance<FabricTarget>()
+        val neoforgeTargets = selectedTargets.filterIsInstance<NeoforgeTarget>()
+
+        val validateTask = project.tasks.register<GraftValidateClassesTask>("validate${pascal}Classes") {
+            group = "verification"
+            description = "Validates bytecode and mixin config compatibility in combined JAR '${this@CombineSpec.name}'."
+            conflictMode.set(this@CombineSpec.classConflictCheck)
+            mixinConflictMode.set(this@CombineSpec.mixinConflictCheck)
+            ignorePatterns.set(this@CombineSpec.ignoreClassConflicts)
+            ignoreMixinConfigs.set(this@CombineSpec.ignoreMixinConfigs)
+            reportFile.set(project.layout.buildDirectory.file("graft/${this@CombineSpec.name}/class-validation-report.txt"))
+
+            for (target in selectedTargets) {
+                val jarFileProvider = target.finalJar.flatMap { it.archiveFile }
+                targetJars.put(target.name, jarFileProvider.map { it.asFile })
+                inputJarFiles.from(jarFileProvider)
+                targetNames.add(target.name)
+                val loaderName = when (target) {
+                    is FabricTarget -> "fabric"
+                    is NeoforgeTarget -> "neoforge"
+                    else -> target.loaderName
+                }
+                targetLoaders.put(target.name, loaderName)
+                targetMcVersions.put(target.name, target.minecraftVersion)
+            }
+        }
+
+        val mergeMetadataTask = project.tasks.register<GraftMergeMetadataTask>("merge${pascal}Metadata") {
+            group = "build"
+            description = "Merges mod metadata, JiJ manifests, services, and AW/AT files for combined JAR '${this@CombineSpec.name}'."
+            modId.set(extension.modId)
+            fabricDependsOverrides.set(this@CombineSpec.fabricDependsOverrides)
+            neoforgeDependsOverrides.set(this@CombineSpec.neoforgeDependsOverrides)
+            outputDir.set(project.layout.buildDirectory.dir("graft/${this@CombineSpec.name}/merged-metadata"))
+
+            for (ft in fabricTargets) {
+                fabricJars.from(ft.finalJar.flatMap { it.archiveFile })
+            }
+            for (nt in neoforgeTargets) {
+                neoforgeJars.from(nt.finalJar.flatMap { it.archiveFile })
+            }
+            for (cfg in bundleConfigs) {
+                bundleJars.from(cfg)
+            }
+        }
+
+        val hasMachete = project.plugins.hasPlugin(MacheteIntegration.PLUGIN_ID) && optimizeEnabled.get()
+
+        val shadowTask = project.tasks.register<ShadowJar>("shadowJar$pascal") {
+            group = "build"
+            description = "Assembles combined ShadowJar '$name' from ${selectedTargets.joinToString { it.name }}."
+            dependsOn(validateTask, mergeMetadataTask)
+
+            if (bundleConfigs.isNotEmpty()) {
+                configurations.set(bundleConfigs)
+            }
+
+            // Exclude files replaced by GraftMergeMetadataTask when reading raw target JARs
+            val mergedExcludes = listOf(
+                "fabric.mod.json",
+                "META-INF/neoforge.mods.toml",
+                "META-INF/jarjar/metadata.json",
+                "META-INF/services/**",
+                "*.accessWidener",
+                "*.accesswidener",
+                "META-INF/accesstransformer.cfg",
+                "*.ct",
+                "*.classtweaker",
+            )
+
+            // Copy merged metadata/services/AW/AT/jarjar FIRST so DuplicatesStrategy.EXCLUDE keeps
+            // merged files over any unmerged duplicates coming from bundleConfigs
+            from(mergeMetadataTask.map { it.outputDir })
+
+            for (target in selectedTargets) {
+                from(target.finalJar.map { project.zipTree(it.archiveFile) }) {
+                    exclude(mergedExcludes)
+                }
+            }
+
+            archiveBaseName.set(this@CombineSpec.archiveBaseName)
+            archiveClassifier.set(if (hasMachete) "fat" else "")
+            duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+
+            // Unify NeoForge JiJ JARs into META-INF/jars/ alongside Fabric JiJ JARs
+            filesMatching("META-INF/jarjar/*.jar") {
+                path = path.replace("META-INF/jarjar/", "META-INF/jars/")
+                duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+            }
+
+            shadowActions.forEach { it.execute(this) }
+        }
+
+        val finalOutput: Provider<RegularFile> = if (hasMachete) {
+            val outFile = this@CombineSpec.archiveBaseName.flatMap { base ->
+                project.layout.buildDirectory.file("libs/$base-${project.version}.jar")
+            }
+            val optTask = MacheteIntegration.registerOptimizeTask(
+                project = project,
+                taskName = "optimizeJar$pascal",
+                inputJar = shadowTask.flatMap { it.archiveFile },
+                outputJar = outFile,
+                configure = optimizeConfigure,
+            )
+            if (attachToAssemble.get()) {
+                project.tasks.named("assemble") { dependsOn(optTask) }
+            }
+            optTask.flatMap { it.output }
+        } else {
+            if (attachToAssemble.get()) {
+                project.tasks.named("assemble") { dependsOn(shadowTask) }
+            }
+            shadowTask.flatMap { it.archiveFile }
+        }
+
+        return CombinedJarHandle(
+            name = name,
+            validateTask = validateTask,
+            mergeMetadataTask = mergeMetadataTask,
+            shadowTask = shadowTask,
+            output = finalOutput,
+        )
+    }
+}

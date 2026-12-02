@@ -1,0 +1,28 @@
+[versions]
+cloche = "0.19.13"
+minecraft-codev-runs = "0.7.2"
+minecraft-codev-access-widener = "0.6.3"
+minecraft-codev-fabric = "0.7.2"
+minecraft-codev-forge = "0.9.2"
+fabric-classtweaker = "0.3.0"
+shadow = "9.6.1"
+machete = "2.0.0"
+asm = "9.9"
+kotlinx-serialization = "1.8.1"
+tomlkt = "0.5.0"
+junit = "5.12.2"
+
+[libraries]
+cloche = { module = "earth.terrarium:cloche", version.ref = "cloche" }
+minecraft-codev-runs = { module = "net.msrandom:minecraft-codev-runs", version.ref = "minecraft-codev-runs" }
+minecraft-codev-access-widener = { module = "net.msrandom:minecraft-codev-access-widener", version.ref = "minecraft-codev-access-widener" }
+minecraft-codev-fabric = { module = "net.msrandom:minecraft-codev-fabric", version.ref = "minecraft-codev-fabric" }
+minecraft-codev-forge = { module = "net.msrandom:minecraft-codev-forge", version.ref = "minecraft-codev-forge" }
+fabric-classtweaker = { module = "net.fabricmc:class-tweaker", version.ref = "fabric-classtweaker" }
+shadow = { module = "com.gradleup.shadow:shadow-gradle-plugin", version.ref = "shadow" }
+machete = { module = "org.redlance.dima_dencep.gradle:Machete", version.ref = "machete" }
+asm = { module = "org.ow2.asm:asm", version.ref = "asm" }
+asm-tree = { module = "org.ow2.asm:asm-tree", version.ref = "asm" }
+kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinx-serialization" }
+tomlkt = { module = "net.peanuuutz.tomlkt:tomlkt", version.ref = "tomlkt" }
+junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
