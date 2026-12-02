@@ -46,26 +46,40 @@ class GraftPluginFunctionalTest {
         )
 
         root.resolve("mod").toFile().mkdirs()
+        root.resolve("mod/src/main/resources").toFile().mkdirs()
+        root.resolve("mod/src/main/resources/demomod.mixins.json").toFile().writeText("""{"package":"org.example.mixin"}""")
+        root.resolve("mod/src/pre263/resources").toFile().mkdirs()
+        root.resolve("mod/src/pre263/resources/demomod-pre263.mixins.json").toFile().writeText("""{"package":"org.example.mixin.pre263"}""")
+        root.resolve("mod/src/neoforge/resources").toFile().mkdirs()
+        root.resolve("mod/src/neoforge/resources/demomod-neoforge.mixins.json").toFile().writeText("""{"package":"org.example.mixin.nf"}""")
+
         root.resolve("mod/build.gradle.kts").toFile().writeText(
             """
+            import earth.terrarium.cloche.api.target.CommonTarget
+            import org.redlance.graft.CommonLayerSpec
+
             plugins {
                 id("org.redlance.graft")
             }
+
+            lateinit var mainCommon: CommonTarget
+            lateinit var nfCommon: CommonTarget
+            lateinit var pre263Layer: CommonLayerSpec
 
             graft {
                 modId = "demomod"
                 expand("description" to "Demo mod")
 
-                common {
+                mainCommon = common {
                     dependencies {
                         api(graftLibrary(":lib"))
                     }
                 }
 
                 fabric {}
-                neoforge {}
+                nfCommon = neoforge {}
 
-                val pre263 = shared("pre263") {}
+                pre263Layer = shared("pre263") {}
 
                 version("26.3") {
                     expand("neoforge_min" to "26.3.0.3-beta")
@@ -78,7 +92,7 @@ class GraftPluginFunctionalTest {
                 }
 
                 version("26.2") {
-                    dependsOn(pre263)
+                    dependsOn(pre263Layer)
                     expand("neoforge_min" to "26.2.0.87")
                     fabric {
                         loaderVersion = "0.19.5"
@@ -113,6 +127,9 @@ class GraftPluginFunctionalTest {
                 doLast {
                     println("SOURCESETS=" + registeredSourceSets.joinToString(","))
                     println("TASKS=" + hasTasks)
+                    println("MAIN_MIXINS=" + mainCommon.mixins.files.map { it.name }.sorted().joinToString(","))
+                    println("PRE263_MIXINS=" + pre263Layer.mixins.files.map { it.name }.sorted().joinToString(","))
+                    println("NF_MIXINS=" + nfCommon.mixins.files.map { it.name }.sorted().joinToString(","))
                 }
             }
             """.trimIndent()
@@ -126,6 +143,9 @@ class GraftPluginFunctionalTest {
 
         assertEquals(TaskOutcome.SUCCESS, result.task(":mod:verifyLayout")?.outcome)
         assertTrue(result.output.contains("TASKS=true"), result.output)
+        assertTrue(result.output.contains("MAIN_MIXINS=demomod.mixins.json"), result.output)
+        assertTrue(result.output.contains("PRE263_MIXINS=demomod-pre263.mixins.json"), result.output)
+        assertTrue(result.output.contains("NF_MIXINS=demomod-neoforge.mixins.json"), result.output)
         assertTrue(result.output.contains("pre263"), result.output)
         assertTrue(result.output.contains("263Fabric"), result.output)
         assertTrue(result.output.contains("263Neoforge"), result.output)

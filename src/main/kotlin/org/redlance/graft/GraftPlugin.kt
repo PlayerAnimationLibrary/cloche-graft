@@ -46,6 +46,11 @@ class GraftPlugin : Plugin<Project> {
         clocheExt.metadata.modId.convention(extension.modId)
 
         project.afterEvaluate {
+            // Auto-discover *.mixins.json files in every layer's resources/ dir (runs before VersionSpec.wireExpand)
+            if (extension.autoDiscoverMixins.get()) {
+                extension.discoverMixins()
+            }
+
             // Stage any .classtweaker files as .ct copies so Cloche's minecraft-codev accepts them seamlessly
             clocheExt.targets.forEach { target ->
                 GraftClassTweakerSupport.stageClasstweakerFiles(project, target.accessWideners)

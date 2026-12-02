@@ -41,6 +41,8 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.tomlkt)
 
+    testImplementation(libs.asm.util)
+    testImplementation(libs.sponge.mixin)
     testImplementation(platform(libs.junit.bom))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")

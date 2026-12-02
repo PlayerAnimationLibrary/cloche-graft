@@ -50,6 +50,8 @@ abstract class CombineSpec @Inject constructor(
     abstract val ignoreMixinConfigs: ListProperty<String>
     abstract val fabricDependsOverrides: MapProperty<String, String>
     abstract val neoforgeDependsOverrides: MapProperty<String, String>
+    abstract val autoMixinPlugin: Property<Boolean>
+    abstract val mergeMixinConfigs: Property<Boolean>
     abstract val optimizeEnabled: Property<Boolean>
 
     private val selectedTargets = linkedSetOf<MinecraftTarget>()
@@ -66,6 +68,8 @@ abstract class CombineSpec @Inject constructor(
         ignoreMixinConfigs.convention(emptyList())
         fabricDependsOverrides.convention(emptyMap())
         neoforgeDependsOverrides.convention(emptyMap())
+        autoMixinPlugin.convention(true)
+        mergeMixinConfigs.convention(true)
         optimizeEnabled.convention(true)
     }
 
@@ -160,6 +164,7 @@ abstract class CombineSpec @Inject constructor(
             mixinConflictMode.set(this@CombineSpec.mixinConflictCheck)
             ignorePatterns.set(this@CombineSpec.ignoreClassConflicts)
             ignoreMixinConfigs.set(this@CombineSpec.ignoreMixinConfigs)
+            autoMixinPlugin.set(this@CombineSpec.autoMixinPlugin)
             reportFile.set(project.layout.buildDirectory.file("graft/${this@CombineSpec.name}/class-validation-report.txt"))
 
             for (target in selectedTargets) {
@@ -179,11 +184,32 @@ abstract class CombineSpec @Inject constructor(
 
         val mergeMetadataTask = project.tasks.register<GraftMergeMetadataTask>("merge${pascal}Metadata") {
             group = "build"
-            description = "Merges mod metadata, JiJ manifests, services, and AW/AT files for combined JAR '${this@CombineSpec.name}'."
+            description = "Merges mod metadata, JiJ manifests, services, mixins, and AW/AT files for combined JAR '${this@CombineSpec.name}'."
             modId.set(extension.modId)
             fabricDependsOverrides.set(this@CombineSpec.fabricDependsOverrides)
             neoforgeDependsOverrides.set(this@CombineSpec.neoforgeDependsOverrides)
+            autoMixinPlugin.set(this@CombineSpec.autoMixinPlugin)
+            mergeMixinConfigs.set(this@CombineSpec.mergeMixinConfigs)
             outputDir.set(project.layout.buildDirectory.dir("graft/${this@CombineSpec.name}/merged-metadata"))
+            mixinReportFile.set(project.layout.buildDirectory.file("graft/${this@CombineSpec.name}/mixin-rules-report.txt"))
+
+            for (target in selectedTargets) {
+                val jarFileProvider = target.finalJar.flatMap { it.archiveFile }
+                targetJars.put(target.name, jarFileProvider.map { it.asFile })
+                val loaderName = when (target) {
+                    is FabricTarget -> "fabric"
+                    is NeoforgeTarget -> "neoforge"
+                    else -> target.loaderName
+                }
+                targetLoaders.put(target.name, loaderName)
+                targetMcVersions.put(target.name, target.minecraftVersion)
+                targetClasspathJars.put(
+                    target.name,
+                    project.provider {
+                        target.sourceSet.compileClasspath.files.filter { it.isFile && it.extension.equals("jar", true) }
+                    },
+                )
+            }
 
             for (ft in fabricTargets) {
                 fabricJars.from(ft.finalJar.flatMap { it.archiveFile })
@@ -208,17 +234,21 @@ abstract class CombineSpec @Inject constructor(
             }
 
             // Exclude files replaced by GraftMergeMetadataTask when reading raw target JARs
-            val mergedExcludes = listOf(
-                "fabric.mod.json",
-                "META-INF/neoforge.mods.toml",
-                "META-INF/jarjar/metadata.json",
-                "META-INF/services/**",
-                "*.accessWidener",
-                "*.accesswidener",
-                "META-INF/accesstransformer.cfg",
-                "*.ct",
-                "*.classtweaker",
-            )
+            val mergedExcludes = buildList {
+                add("fabric.mod.json")
+                add("META-INF/neoforge.mods.toml")
+                add("META-INF/jarjar/metadata.json")
+                add("META-INF/services/**")
+                add("*.accessWidener")
+                add("*.accesswidener")
+                add("META-INF/accesstransformer.cfg")
+                add("*.ct")
+                add("*.classtweaker")
+                if (this@CombineSpec.autoMixinPlugin.get() || this@CombineSpec.mergeMixinConfigs.get()) {
+                    add("*.mixins.json")
+                    add("**/*.mixins.json")
+                }
+            }
 
             // Copy merged metadata/services/AW/AT/jarjar FIRST so DuplicatesStrategy.EXCLUDE keeps
             // merged files over any unmerged duplicates coming from bundleConfigs

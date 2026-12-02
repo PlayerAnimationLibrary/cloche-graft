@@ -20,13 +20,16 @@ import net.peanuuutz.tomlkt.buildTomlTable
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.CacheableTask
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
@@ -54,6 +57,24 @@ abstract class GraftMergeMetadataTask : DefaultTask() {
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val bundleJars: ConfigurableFileCollection
 
+    @get:Internal
+    abstract val targetJars: MapProperty<String, File>
+
+    @get:Input
+    abstract val targetLoaders: MapProperty<String, String>
+
+    @get:Input
+    abstract val targetMcVersions: MapProperty<String, String>
+
+    @get:Internal
+    abstract val targetClasspathJars: MapProperty<String, List<File>>
+
+    @get:Input
+    abstract val autoMixinPlugin: Property<Boolean>
+
+    @get:Input
+    abstract val mergeMixinConfigs: Property<Boolean>
+
     @get:Input
     abstract val modId: Property<String>
 
@@ -70,9 +91,17 @@ abstract class GraftMergeMetadataTask : DefaultTask() {
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
 
+    @get:OutputFile
+    @get:Optional
+    abstract val mixinReportFile: RegularFileProperty
+
     init {
         fabricDependsOverrides.convention(emptyMap())
         neoforgeDependsOverrides.convention(emptyMap())
+        targetLoaders.convention(emptyMap())
+        targetMcVersions.convention(emptyMap())
+        autoMixinPlugin.convention(true)
+        mergeMixinConfigs.convention(true)
     }
 
     @TaskAction
@@ -86,11 +115,36 @@ abstract class GraftMergeMetadataTask : DefaultTask() {
         val bundleFiles = bundleJars.files.filter(File::isFile)
         val allFiles = fabricFiles + neoforgeFiles + bundleFiles
 
+        val mixinResult = if ((autoMixinPlugin.get() || mergeMixinConfigs.get()) && targetJars.orNull?.isNotEmpty() == true) {
+            val loaders = targetLoaders.get()
+            val mcVersions = targetMcVersions.get()
+            val classpaths = targetClasspathJars.orNull.orEmpty()
+            val inputs = targetJars.get().map { (name, jar) ->
+                GraftMixinMerger.TargetInput(
+                    name = name,
+                    loader = loaders[name] ?: "unknown",
+                    mcVersion = mcVersions[name] ?: "unknown",
+                    jarFile = jar,
+                    classpathJars = classpaths[name].orEmpty(),
+                )
+            }
+            GraftMixinMerger.process(
+                targets = inputs,
+                modId = modId.get(),
+                autoMixinPlugin = autoMixinPlugin.get(),
+                mergeMixinConfigs = mergeMixinConfigs.get(),
+                outputDir = out,
+                reportFile = mixinReportFile.orNull?.asFile,
+            )
+        } else {
+            null
+        }
+
         mergeServiceFiles(allFiles, out)
         val awFileName = mergeAccessWideners(fabricFiles, modId.get(), out)
         val hasAt = mergeAccessTransformers(neoforgeFiles, out)
-        mergeFabricModJsons(fabricFiles, awFileName, fabricDependsOverrides.get(), out)
-        mergeNeoforgeModsTomls(neoforgeFiles, hasAt, modId.get(), neoforgeDependsOverrides.get(), out)
+        mergeFabricModJsons(fabricFiles, awFileName, fabricDependsOverrides.get(), out, mixinResult?.fabricMixinConfigs)
+        mergeNeoforgeModsTomls(neoforgeFiles, hasAt, modId.get(), neoforgeDependsOverrides.get(), out, mixinResult?.neoforgeMixinConfigs)
         mergeJarJarMetadata(neoforgeFiles, out)
     }
 
@@ -205,6 +259,7 @@ abstract class GraftMergeMetadataTask : DefaultTask() {
             accessWidenerFile: String?,
             dependsOverrides: Map<String, String>,
             outputDir: File,
+            mixinConfigsOverride: List<String>? = null,
         ) {
             val parsed = fabricJars.mapNotNull { jar ->
                 ZipFile(jar).use { zip ->
@@ -217,21 +272,29 @@ abstract class GraftMergeMetadataTask : DefaultTask() {
 
             val base = parsed.first().toMutableMap()
 
-            // Merge mixins deduplicated by config name
-            val seenMixins = linkedMapOf<String, JsonElement>()
-            for (obj in parsed) {
-                val mixins = obj["mixins"]?.jsonArray ?: continue
-                for (m in mixins) {
-                    val key = when (m) {
-                        is JsonPrimitive -> m.content
-                        is JsonObject -> m["config"]?.jsonPrimitive?.content ?: m.toString()
-                        else -> m.toString()
-                    }
-                    seenMixins.putIfAbsent(key, m)
+            if (mixinConfigsOverride != null) {
+                if (mixinConfigsOverride.isNotEmpty()) {
+                    base["mixins"] = JsonArray(mixinConfigsOverride.map(::JsonPrimitive))
+                } else {
+                    base.remove("mixins")
                 }
-            }
-            if (seenMixins.isNotEmpty()) {
-                base["mixins"] = JsonArray(seenMixins.values.toList())
+            } else {
+                // Merge mixins deduplicated by config name
+                val seenMixins = linkedMapOf<String, JsonElement>()
+                for (obj in parsed) {
+                    val mixins = obj["mixins"]?.jsonArray ?: continue
+                    for (m in mixins) {
+                        val key = when (m) {
+                            is JsonPrimitive -> m.content
+                            is JsonObject -> m["config"]?.jsonPrimitive?.content ?: m.toString()
+                            else -> m.toString()
+                        }
+                        seenMixins.putIfAbsent(key, m)
+                    }
+                }
+                if (seenMixins.isNotEmpty()) {
+                    base["mixins"] = JsonArray(seenMixins.values.toList())
+                }
             }
 
             // Merge JiJ jars deduplicated by file path
@@ -284,6 +347,7 @@ abstract class GraftMergeMetadataTask : DefaultTask() {
             modId: String,
             dependsOverrides: Map<String, String>,
             outputDir: File,
+            mixinConfigsOverride: List<String>? = null,
         ) {
             val parsed = neoforgeJars.mapNotNull { jar ->
                 ZipFile(jar).use { zip ->
@@ -298,11 +362,15 @@ abstract class GraftMergeMetadataTask : DefaultTask() {
 
             // Collect merged mixins
             val mixinConfigs = linkedSetOf<String>()
-            for (table in parsed) {
-                val mixins = table["mixins"] as? TomlArray ?: continue
-                for (m in mixins) {
-                    val cfg = ((m as? TomlTable)?.get("config") as? TomlLiteral)?.content ?: continue
-                    mixinConfigs.add(cfg)
+            if (mixinConfigsOverride != null) {
+                mixinConfigs.addAll(mixinConfigsOverride)
+            } else {
+                for (table in parsed) {
+                    val mixins = table["mixins"] as? TomlArray ?: continue
+                    for (m in mixins) {
+                        val cfg = ((m as? TomlTable)?.get("config") as? TomlLiteral)?.content ?: continue
+                        mixinConfigs.add(cfg)
+                    }
                 }
             }
 

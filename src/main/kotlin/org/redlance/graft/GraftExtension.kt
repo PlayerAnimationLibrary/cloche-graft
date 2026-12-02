@@ -6,7 +6,9 @@ import earth.terrarium.cloche.api.target.MinecraftTarget
 import earth.terrarium.cloche.api.target.compilation.ClocheDependencyHandler
 import org.gradle.api.Action
 import org.gradle.api.Project
+import org.gradle.api.artifacts.ModuleDependency
 import org.gradle.api.artifacts.ProjectDependency
+import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.plugins.JavaPluginExtension
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
@@ -30,6 +32,7 @@ abstract class GraftExtension @Inject constructor(
     abstract val defaultRuns: Property<Boolean>
     abstract val disableDefaultShadowJar: Property<Boolean>
     abstract val interfaceInjection: Property<Boolean>
+    abstract val autoDiscoverMixins: Property<Boolean>
     abstract val metadataExpandFiles: ListProperty<String>
 
     internal val globalExpandProps = linkedMapOf<String, Any>()
@@ -56,6 +59,7 @@ abstract class GraftExtension @Inject constructor(
         defaultRuns.convention(true)
         disableDefaultShadowJar.convention(true)
         interfaceInjection.convention(true)
+        autoDiscoverMixins.convention(true)
         metadataExpandFiles.convention(listOf("fabric.mod.json", "META-INF/neoforge.mods.toml"))
     }
 
@@ -181,7 +185,7 @@ abstract class GraftExtension @Inject constructor(
     fun graftLibrary(path: String): ProjectDependency = project.dependencies.graftLibrary(project, path)
 
     /** Groovy-friendly helper equivalent to Kotlin's `ModuleDependency.excludeMinecraftLibs()`. */
-    fun excludeMinecraftLibs(dependency: org.gradle.api.artifacts.ModuleDependency) {
+    fun excludeMinecraftLibs(dependency: ModuleDependency) {
         dependency.excludeMinecraftLibs()
     }
 
@@ -191,6 +195,33 @@ abstract class GraftExtension @Inject constructor(
         neoforgeCommonTarget?.let(::add)
         sharedLayers.values.forEach { add(it.target) }
         versionSpecs.values.forEach { add(it.commonTarget) }
+    }
+
+    /**
+     * Automatically discovers `*.mixins.json` files placed in the root of any registered layer's
+     * `resources/` directory so users don't have to repeat `mixins.from(...)` for every layer.
+     */
+    internal fun discoverMixins() {
+        fun scan(sourceSet: SourceSet, mixins: ConfigurableFileCollection) {
+            val existing = mixins.files.map { it.canonicalPath }.toHashSet()
+            for (resDir in sourceSet.resources.srcDirs) {
+                if (!resDir.isDirectory) continue
+                val found = resDir.listFiles { f -> f.isFile && f.name.endsWith(".mixins.json") }
+                    ?.sortedBy { it.name }
+                    .orEmpty()
+                for (f in found) {
+                    if (existing.add(f.canonicalPath)) {
+                        mixins.from(f)
+                    }
+                }
+            }
+        }
+        for (common in allCommonTargets()) {
+            scan(common.sourceSet, common.mixins)
+        }
+        for (leaf in allLeafTargets()) {
+            scan(leaf.sourceSet, leaf.mixins)
+        }
     }
 
     internal fun ensureFabricCommon(): CommonTarget {

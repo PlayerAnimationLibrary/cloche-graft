@@ -90,6 +90,10 @@ abstract class GraftValidateClassesTask : DefaultTask() {
     @get:Input
     abstract val ignoreMixinConfigs: ListProperty<String>
 
+    /** Whether Graft generates an automatic `IMixinConfigPlugin` (relaxes missing `"plugin"` check). */
+    @get:Input
+    abstract val autoMixinPlugin: Property<Boolean>
+
     @get:OutputFile
     abstract val reportFile: RegularFileProperty
 
@@ -98,6 +102,7 @@ abstract class GraftValidateClassesTask : DefaultTask() {
         mixinConflictMode.convention(ConflictMode.ERROR)
         ignorePatterns.convention(emptyList())
         ignoreMixinConfigs.convention(emptyList())
+        autoMixinPlugin.convention(false)
         targetLoaders.convention(emptyMap())
         targetMcVersions.convention(emptyMap())
     }
@@ -126,6 +131,7 @@ abstract class GraftValidateClassesTask : DefaultTask() {
                 loaders = targetLoaders.get(),
                 mcVersions = targetMcVersions.get(),
                 ignoreConfigs = ignoreMixinConfigs.get().toSet(),
+                autoMixinPlugin = autoMixinPlugin.get(),
             )
         }
 
@@ -215,6 +221,7 @@ abstract class GraftValidateClassesTask : DefaultTask() {
             loaders: Map<String, String>,
             mcVersions: Map<String, String>,
             ignoreConfigs: Set<String> = emptySet(),
+            autoMixinPlugin: Boolean = false,
         ): List<String> {
             val issues = mutableListOf<String>()
 
@@ -302,7 +309,7 @@ abstract class GraftValidateClassesTask : DefaultTask() {
 
                 for ((cfg, presentVersions) in versionsByConfig) {
                     val missingVersions = versionsInLoader - presentVersions
-                    if (missingVersions.isNotEmpty() && configHasPlugin[cfg] != true) {
+                    if (missingVersions.isNotEmpty() && !autoMixinPlugin && configHasPlugin[cfg] != true) {
                         issues.add(
                             "Version-specific mixin config '$cfg' ($loader: present in [${presentVersions.joinToString()}], " +
                                 "missing in [${missingVersions.joinToString()}]) has no \"plugin\" (IMixinConfigPlugin) " +
