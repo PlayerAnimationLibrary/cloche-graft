@@ -1,6 +1,10 @@
 # Cloche Graft (`org.redlance.graft`)
 
-Ergonomic helper Gradle plugin for [Terrarium Cloche](https://github.com/terrarium-earth/cloche) that provides:
+Ergonomic helper Gradle plugin for [Terrarium Cloche](https://github.com/terrarium-earth/cloche).
+
+**Documentation:** [docs.zigythebird.com/graft/intro](https://docs.zigythebird.com/graft/intro) (includes a full guide to Terrarium Cloche fundamentals, Graft setup, shared layers, universal JARs, and DSL reference).
+
+## Features
 
 - **2D (`version × loader`) source layout** without boilerplate:
   ```text
@@ -18,7 +22,7 @@ Ergonomic helper Gradle plugin for [Terrarium Cloche](https://github.com/terrari
   │   └── neoforge/     # NeoForge 26.3 only
   └── test/             # JUnit tests wired to a chosen Cloche target
   ```
-- **Native Fabric `class-tweaker` interface injection** (`inject-interface` / `transitive-inject-interface` in `.ct` + transitive `loom:injected_interfaces` from dependencies): hooks directly into Cloche's `AccessWiden` pass using Fabric's official `InterfaceInjectionClassVisitor` and preserves `transitive-inject-interface` in `MergeAccessWideners`.
+- **Native Fabric `class-tweaker` support** (`.classtweaker` / `.ct` / `.accesswidener`, `official` and `named` headers, `inject-interface` / `transitive-inject-interface` + transitive `loom:injected_interfaces` from dependencies): hooks directly into Cloche's `AccessWiden` pass using Fabric's official `ClassTweaker.createClassVisitor` and preserves all directives in `MergeAccessWideners`.
 - **Intermediate shared layers (`shared("...")` + `dependsOn(...)`)** analogous to Kotlin Multiplatform's `nonWebMain`, allowing any subset of Minecraft versions (e.g. `pre263` for `26.1` + `26.2`, `mc262Plus` for `26.2` + `26.3`) to share code, mixins, and JiJ includes while Cloche builds each layer's API stub strictly from the intersection of its dependent targets.
 - **Static `fabric.mod.json` & `neoforge.mods.toml` with `expand`** (including built-in `${graft_fabric_mixins}` and `${graft_neoforge_mixins}` placeholders automatically populated from each target's inherited `mixins.from(...)` layers).
 - **Combined JARs built around `ShadowJar`** — across loaders (`26.3:fabric + 26.3:neoforge`), across Minecraft versions (`26.2 + 26.3`), or both in a single universal JAR:
