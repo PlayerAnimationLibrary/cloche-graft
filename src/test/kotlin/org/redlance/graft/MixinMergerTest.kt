@@ -319,6 +319,102 @@ class MixinMergerTest {
     }
 
     @Test
+    fun `never merges configs into a parent package that contains non-mixin classes`(@TempDir tempDir: Path) {
+        val dir = tempDir.toFile()
+
+        val mc261Jar = createClassJar(File(dir, "mc-26.1.jar"), listOf("net/minecraft/Legacy261"))
+        val mc263Jar = createClassJar(File(dir, "mc-26.3.jar"), listOf("net/minecraft/Modern263"))
+        val bundleJar = createClassJar(File(dir, "bundle.jar"), listOf("com/example/mod/api/SomeApiClass"))
+
+        val archCfg = """{"required":true,"package":"com.example.mod.arch.mixin","mixins":["CommonMixin"]}"""
+        val v261Cfg = """{"required":true,"package":"com.example.mod.arch.mixin.v261","mixins":["Only261Mixin"]}"""
+        val neoCfg = """{"required":true,"package":"com.example.mod.neoforge.mixins","mixins":["NeoOnlyMixin"]}"""
+
+        val dummyClass = byteArrayOf(0xCA.toByte(), 0xFE.toByte())
+        val jar261Fabric = createJar(
+            File(dir, "26.1-fabric.jar"),
+            mapOf(
+                "fabric.mod.json" to """{"schemaVersion":1,"id":"emotecraft","version":"1.0","mixins":["mod-arch.mixins.json","mod-26_1.mixins.json"]}""".toByteArray(),
+                "mod-arch.mixins.json" to archCfg.toByteArray(),
+                "mod-26_1.mixins.json" to v261Cfg.toByteArray(),
+                "com/example/mod/main/IPlayerEntity.class" to dummyClass,
+            ),
+        )
+        val jar263Fabric = createJar(
+            File(dir, "26.3-fabric.jar"),
+            mapOf(
+                "fabric.mod.json" to """{"schemaVersion":1,"id":"emotecraft","version":"1.0","mixins":["mod-arch.mixins.json"]}""".toByteArray(),
+                "mod-arch.mixins.json" to archCfg.toByteArray(),
+                "com/example/mod/main/IPlayerEntity.class" to dummyClass,
+            ),
+        )
+        val jar261Neoforge = createJar(
+            File(dir, "26.1-neoforge.jar"),
+            mapOf(
+                "META-INF/neoforge.mods.toml" to """
+                    modLoader="javafml"
+                    [[mixins]]
+                    config="mod-arch.mixins.json"
+                    [[mixins]]
+                    config="mod-26_1.mixins.json"
+                    [[mixins]]
+                    config="mod-neo.mixins.json"
+                """.trimIndent().toByteArray(),
+                "mod-arch.mixins.json" to archCfg.toByteArray(),
+                "mod-26_1.mixins.json" to v261Cfg.toByteArray(),
+                "mod-neo.mixins.json" to neoCfg.toByteArray(),
+                "com/example/mod/main/IPlayerEntity.class" to dummyClass,
+            ),
+        )
+        val jar263Neoforge = createJar(
+            File(dir, "26.3-neoforge.jar"),
+            mapOf(
+                "META-INF/neoforge.mods.toml" to """
+                    modLoader="javafml"
+                    [[mixins]]
+                    config="mod-arch.mixins.json"
+                    [[mixins]]
+                    config="mod-neo.mixins.json"
+                """.trimIndent().toByteArray(),
+                "mod-arch.mixins.json" to archCfg.toByteArray(),
+                "mod-neo.mixins.json" to neoCfg.toByteArray(),
+                "com/example/mod/main/IPlayerEntity.class" to dummyClass,
+            ),
+        )
+
+        val outDir = File(dir, "out")
+        val result = GraftMixinMerger.process(
+            targets = listOf(
+                TargetInput("26.1:fabric", "fabric", "26.1", jar261Fabric, listOf(mc261Jar)),
+                TargetInput("26.3:fabric", "fabric", "26.3", jar263Fabric, listOf(mc263Jar)),
+                TargetInput("26.1:neoforge", "neoforge", "26.1", jar261Neoforge, listOf(mc261Jar)),
+                TargetInput("26.3:neoforge", "neoforge", "26.3", jar263Neoforge, listOf(mc263Jar)),
+            ),
+            modId = "emotecraft",
+            autoMixinPlugin = true,
+            mergeMixinConfigs = true,
+            outputDir = outDir,
+            bundleJars = listOf(bundleJar),
+        )
+
+        // arch + v261 merge cleanly under com.example.mod.arch.mixin, while mod-neo stays separate and NeoForge-only
+        assertEquals(listOf("emotecraft.mixins.json"), result.fabricMixinConfigs)
+        assertEquals(listOf("emotecraft.mixins.json", "mod-neo.mixins.json"), result.neoforgeMixinConfigs)
+
+        val mergedJson = Json.parseToJsonElement(File(outDir, "emotecraft.mixins.json").readText()).jsonObject
+        assertEquals("com.example.mod.arch.mixin", mergedJson["package"]?.jsonPrimitive?.content)
+        assertEquals(
+            listOf("CommonMixin", "v261.Only261Mixin"),
+            mergedJson["mixins"]?.jsonArray?.map { it.jsonPrimitive.content },
+        )
+
+        val neoJson = Json.parseToJsonElement(File(outDir, "mod-neo.mixins.json").readText()).jsonObject
+        assertEquals("com.example.mod.neoforge.mixins", neoJson["package"]?.jsonPrimitive?.content)
+        assertNull(neoJson["plugin"])
+        assertNull(result.rules["com.example.mod.neoforge.mixins.NeoOnlyMixin"])
+    }
+
+    @Test
     fun `fails loudly when targets cannot be distinguished by any classpath class`(@TempDir tempDir: Path) {
         val dir = tempDir.toFile()
         val identicalMcJar = createClassJar(File(dir, "mc.jar"), listOf("net/minecraft/world/entity/Player"))

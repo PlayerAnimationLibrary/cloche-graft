@@ -135,6 +135,7 @@ abstract class GraftMergeMetadataTask : DefaultTask() {
                 mergeMixinConfigs = mergeMixinConfigs.get(),
                 outputDir = out,
                 reportFile = mixinReportFile.orNull?.asFile,
+                bundleJars = bundleFiles,
             )
         } else {
             null

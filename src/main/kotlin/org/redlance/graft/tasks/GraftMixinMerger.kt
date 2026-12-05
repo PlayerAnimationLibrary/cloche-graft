@@ -62,6 +62,20 @@ internal object GraftMixinMerger {
             get() = !seenInCommonOrServer
     }
 
+    private data class MergedGroup(
+        val commonPkg: String,
+        val configs: List<ParsedConfig>,
+    )
+
+    private data class NamedMergedGroup(
+        val configName: String,
+        val commonPkg: String,
+        val configs: List<ParsedConfig>,
+        val inFabric: Boolean,
+        val inNeoforge: Boolean,
+        val audience: Set<String>,
+    )
+
     fun process(
         targets: List<TargetInput>,
         modId: String,
@@ -69,6 +83,7 @@ internal object GraftMixinMerger {
         mergeMixinConfigs: Boolean,
         outputDir: File,
         reportFile: File? = null,
+        bundleJars: List<File> = emptyList(),
     ): MixinMergeResult {
         if (targets.isEmpty()) {
             return MixinMergeResult(emptyList(), emptyList(), null, emptyMap())
@@ -116,50 +131,48 @@ internal object GraftMixinMerger {
             return MixinMergeResult(emptyList(), emptyList(), null, emptyMap())
         }
 
+        val nonMixinClasses = collectNonMixinClasses(targets, bundleJars, mixinEntries.keys)
         val mergeableConfigs = if (mergeMixinConfigs) {
             parsedConfigs.values.filter { it.canMerge }
         } else {
             emptyList()
         }
-        val commonPkg = if (mergeableConfigs.size >= 2) {
-            commonPackagePrefix(mergeableConfigs.map { it.pkg })
+        val rawMergedGroups = if (mergeableConfigs.size >= 2) {
+            partitionMergeGroups(mergeableConfigs, nonMixinClasses)
         } else {
-            ""
+            emptyList()
         }
-        val doMerge = mergeableConfigs.size >= 2 && commonPkg.isNotEmpty()
-        val mergedPathsSet = if (doMerge) mergeableConfigs.map { it.configPath }.toSet() else emptySet()
-
+        val mergedPathsSet = rawMergedGroups.flatMap { g -> g.configs.map { it.configPath } }.toSet()
         val keptConfigs = parsedConfigs.values.filter { it.configPath !in mergedPathsSet }
-        val mergedConfigName = if (doMerge) {
-            val preferred = "$modId.mixins.json"
-            if (keptConfigs.any { it.configPath == preferred }) "$modId-merged.mixins.json" else preferred
-        } else {
-            null
-        }
 
         val targetsByName = targets.associateBy { it.name }
         val allTargetNames = targets.map { it.name }.toSet()
         val fabricTargetNames = targets.filter { it.loader == "fabric" }.map { it.name }.toSet()
         val neoforgeTargetNames = targets.filter { it.loader == "neoforge" }.map { it.name }.toSet()
 
-        val mergedInFabric = doMerge && mergeableConfigs.any { cfg ->
-            targetsByConfig[cfg.configPath].orEmpty().any { it in fabricTargetNames }
-        }
-        val mergedInNeoforge = doMerge && mergeableConfigs.any { cfg ->
-            targetsByConfig[cfg.configPath].orEmpty().any { it in neoforgeTargetNames }
-        }
-        val mergedConfigAudience = buildSet {
-            if (mergedInFabric) addAll(fabricTargetNames)
-            if (mergedInNeoforge) addAll(neoforgeTargetNames)
+        val usedNames = keptConfigs.mapTo(hashSetOf()) { it.configPath }
+        val mergedGroups = rawMergedGroups.mapIndexed { index, group ->
+            val configName = allocateMergedConfigName(modId, index, usedNames)
+            val inFabric = group.configs.any { cfg ->
+                targetsByConfig[cfg.configPath].orEmpty().any { it in fabricTargetNames }
+            }
+            val inNeoforge = group.configs.any { cfg ->
+                targetsByConfig[cfg.configPath].orEmpty().any { it in neoforgeTargetNames }
+            }
+            val audience = buildSet {
+                if (inFabric) addAll(fabricTargetNames)
+                if (inNeoforge) addAll(neoforgeTargetNames)
+            }
+            NamedMergedGroup(configName, group.commonPkg, group.configs, inFabric, inNeoforge, audience)
         }
 
         val mixinAudience = linkedMapOf<String, Set<String>>()
         val autoGuardedConfigs = linkedSetOf<String>()
 
-        if (doMerge && mergedConfigName != null) {
-            for (cfg in mergeableConfigs) {
+        for (group in mergedGroups) {
+            for (cfg in group.configs) {
                 for (rel in cfg.mixins + cfg.client + cfg.server) {
-                    mixinAudience["${cfg.pkg}.$rel"] = mergedConfigAudience
+                    mixinAudience["${cfg.pkg}.$rel"] = group.audience
                 }
             }
         }
@@ -222,16 +235,16 @@ internal object GraftMixinMerger {
             null
         }
 
-        if (doMerge && mergedConfigName != null) {
-            val needsPlugin = pluginFqcn != null && mergeableConfigs.any { cfg ->
+        for (group in mergedGroups) {
+            val needsPlugin = pluginFqcn != null && group.configs.any { cfg ->
                 (cfg.mixins + cfg.client + cfg.server).any { rel -> "${cfg.pkg}.$rel" in rules }
             }
             val mergedJson = buildMergedConfigJson(
-                configs = mergeableConfigs,
-                commonPkg = commonPkg,
+                configs = group.configs,
+                commonPkg = group.commonPkg,
                 pluginFqcn = if (needsPlugin) pluginFqcn else null,
             )
-            val outFile = File(outputDir, mergedConfigName)
+            val outFile = File(outputDir, group.configName)
             outFile.parentFile?.mkdirs()
             outFile.writeText(prettyJson.encodeToString(JsonObject.serializer(), mergedJson) + "\n")
         }
@@ -251,7 +264,9 @@ internal object GraftMixinMerger {
         }
 
         val fabricConfigs = buildList {
-            if (mergedConfigName != null && mergedInFabric) add(mergedConfigName)
+            for (group in mergedGroups) {
+                if (group.inFabric) add(group.configName)
+            }
             for (cfg in keptConfigs) {
                 if (targetsByConfig[cfg.configPath].orEmpty().any { it in fabricTargetNames }) {
                     add(cfg.configPath)
@@ -259,7 +274,9 @@ internal object GraftMixinMerger {
             }
         }
         val neoforgeConfigs = buildList {
-            if (mergedConfigName != null && mergedInNeoforge) add(mergedConfigName)
+            for (group in mergedGroups) {
+                if (group.inNeoforge) add(group.configName)
+            }
             for (cfg in keptConfigs) {
                 if (targetsByConfig[cfg.configPath].orEmpty().any { it in neoforgeTargetNames }) {
                     add(cfg.configPath)
@@ -270,7 +287,12 @@ internal object GraftMixinMerger {
         reportFile?.let { rf ->
             rf.parentFile?.mkdirs()
             rf.writeText(buildString {
-                appendLine("Merged mixin config: ${mergedConfigName ?: "(disabled / not needed)"}")
+                val mergedSummary = if (mergedGroups.isEmpty()) {
+                    "(disabled / not needed)"
+                } else {
+                    mergedGroups.joinToString { "${it.configName} (${it.commonPkg})" }
+                }
+                appendLine("Merged mixin config(s): $mergedSummary")
                 appendLine("Generated plugin: ${pluginFqcn ?: "(none)"}")
                 appendLine("Fabric configs: ${fabricConfigs.joinToString()}")
                 appendLine("NeoForge configs: ${neoforgeConfigs.joinToString()}")
@@ -287,6 +309,98 @@ internal object GraftMixinMerger {
             generatedPluginClass = pluginFqcn,
             rules = rules,
         )
+    }
+
+    private fun allocateMergedConfigName(modId: String, index: Int, usedNames: MutableSet<String>): String {
+        val preferred = if (index == 0) "$modId.mixins.json" else "$modId-merged-${index + 1}.mixins.json"
+        if (usedNames.add(preferred)) return preferred
+        val fallback = if (index == 0) "$modId-merged.mixins.json" else "$modId-merged-${index + 1}.mixins.json"
+        if (usedNames.add(fallback)) return fallback
+        var n = 2
+        while (true) {
+            val candidate = "$modId-merged-$n.mixins.json"
+            if (usedNames.add(candidate)) return candidate
+            n++
+        }
+    }
+
+    private fun collectNonMixinClasses(
+        targets: List<TargetInput>,
+        bundleJars: List<File>,
+        mixinFqcns: Set<String>,
+    ): Set<String> {
+        val nonMixins = hashSetOf<String>()
+        val jars = (targets.map { it.jarFile } + bundleJars).distinct().filter { it.isFile }
+        for (jar in jars) {
+            runCatching {
+                ZipFile(jar).use { zip ->
+                    val entries = zip.entries()
+                    while (entries.hasMoreElements()) {
+                        val e = entries.nextElement()
+                        if (e.isDirectory || !e.name.endsWith(".class")) continue
+                        if (e.name == "module-info.class" || e.name.startsWith("META-INF/")) continue
+                        val fqcn = e.name.removeSuffix(".class").replace('/', '.')
+                        val outer = fqcn.substringBefore('$')
+                        if (fqcn !in mixinFqcns && outer !in mixinFqcns) {
+                            nonMixins.add(fqcn)
+                        }
+                    }
+                }
+            }
+        }
+        return nonMixins
+    }
+
+    /**
+     * SpongeMixin forbids loading any non-mixin class whose package starts with a mixin config's
+     * `"package"`. Merging configs under [candidatePkg] is only safe if no non-mixin class falls
+     * under [candidatePkg] unless it already belonged to one of the original config packages.
+     */
+    private fun isSafeMergedPackage(
+        candidatePkg: String,
+        configs: List<ParsedConfig>,
+        nonMixinClasses: Set<String>,
+    ): Boolean {
+        if (candidatePkg.isEmpty()) return false
+        val candidatePrefix = "$candidatePkg."
+        val existingPrefixes = configs.map { "${it.pkg}." }
+        return nonMixinClasses.none { cls ->
+            cls.startsWith(candidatePrefix) && existingPrefixes.none { cls.startsWith(it) }
+        }
+    }
+
+    private fun partitionMergeGroups(
+        mergeableConfigs: List<ParsedConfig>,
+        nonMixinClasses: Set<String>,
+    ): List<MergedGroup> {
+        val groups = mergeableConfigs.map { MergedGroup(it.pkg, listOf(it)) }.toMutableList()
+        while (groups.size >= 2) {
+            var bestI = -1
+            var bestJ = -1
+            var bestPkg = ""
+            var bestDepth = -1
+
+            for (i in groups.indices) {
+                for (j in i + 1 until groups.size) {
+                    val prefix = commonPackagePrefix(listOf(groups[i].commonPkg, groups[j].commonPkg))
+                    if (prefix.isEmpty()) continue
+                    val depth = prefix.count { it == '.' } + 1
+                    if (depth <= bestDepth) continue
+                    val combined = groups[i].configs + groups[j].configs
+                    if (isSafeMergedPackage(prefix, combined, nonMixinClasses)) {
+                        bestI = i
+                        bestJ = j
+                        bestPkg = prefix
+                        bestDepth = depth
+                    }
+                }
+            }
+
+            if (bestI < 0) break
+            groups[bestI] = MergedGroup(bestPkg, groups[bestI].configs + groups[bestJ].configs)
+            groups.removeAt(bestJ)
+        }
+        return groups.filter { it.configs.size >= 2 }
     }
 
     private fun computeClassProbes(
