@@ -278,6 +278,232 @@ class GraftPluginFunctionalTest {
         }
     }
 
+    @Test
+    fun `publishes a combined JAR under its own artifactId with the sources of the selected targets`(@TempDir root: Path) {
+        writePublishingProject(root, extraScript = "")
+
+        val result = GradleRunner.create()
+            .withProjectDir(root.toFile())
+            .withPluginClasspath()
+            .withArguments("verifyPublication", "sourcesJarMc263", "--stacktrace")
+            .build()
+
+        assertEquals(TaskOutcome.SUCCESS, result.task(":verifyPublication")?.outcome)
+        assertTrue(result.output.contains("ARTIFACT_ID=demo-mc263"), result.output)
+        assertTrue(result.output.contains("ARTIFACTS=[:jar, sources:jar]"), result.output)
+        assertTrue(result.output.contains("DESCRIPTION=Demo"), result.output)
+
+        val sourcesJar = root.resolve("build/libs/publish-test-mc263-1.0.0-sources.jar").toFile()
+        val javaEntries = java.util.zip.ZipFile(sourcesJar).use { zip ->
+            zip.entries().asSequence().map { it.name }.filter { it.endsWith(".java") }.sorted().toList()
+        }
+        assertEquals(
+            listOf("org/example/Common.java", "org/example/F263.java", "org/example/FabricOnly.java", "org/example/V263.java"),
+            javaEntries,
+        )
+    }
+
+    @Test
+    fun `keeps Cloche's artifactId rule in subprojects that inherit the flag`(@TempDir root: Path) {
+        writePublishingProject(root, extraScript = "")
+        root.resolve("settings.gradle.kts").toFile().appendText("\ninclude(\"child\")\n")
+        root.resolve("child").toFile().mkdirs()
+        root.resolve("child/build.gradle.kts").toFile().writeText(
+            """
+            plugins {
+                id("org.redlance.graft")
+                `maven-publish`
+            }
+
+            publishing {
+                publications {
+                    register<MavenPublication>("custom") {
+                        artifactId = "other"
+                    }
+                }
+            }
+            """.trimIndent()
+        )
+
+        val result = GradleRunner.create()
+            .withProjectDir(root.toFile())
+            .withPluginClasspath()
+            .withArguments("help")
+            .buildAndFail()
+
+        assertTrue(result.output.contains("artifactId 'other' set for publication 'custom' in project ':child'"), result.output)
+    }
+
+    @Test
+    fun `leaves the rule to Cloche in a subproject that sets the flag itself`(@TempDir root: Path) {
+        writePublishingProject(root, extraScript = "")
+        root.resolve("settings.gradle.kts").toFile().appendText("\ninclude(\"child\")\n")
+        root.resolve("child").toFile().mkdirs()
+        root.resolve("child/gradle.properties").toFile().writeText("earth.terrarium.cloche.allow-maven-artifact-id=true\n")
+        root.resolve("child/build.gradle.kts").toFile().writeText(
+            """
+            plugins {
+                id("org.redlance.graft")
+                `maven-publish`
+            }
+
+            publishing {
+                publications {
+                    register<MavenPublication>("custom") {
+                        artifactId = "other"
+                    }
+                }
+            }
+            """.trimIndent()
+        )
+
+        val result = GradleRunner.create()
+            .withProjectDir(root.toFile())
+            .withPluginClasspath()
+            .withArguments("help")
+            .build()
+
+        assertTrue(result.output.contains("WARNING: artifactId set for publication 'custom' in project ':child'"), result.output)
+    }
+
+    @Test
+    fun `exempts the combined JAR of a Graft subproject under a publishing parent`(@TempDir root: Path) {
+        writePublishingProject(root, extraScript = "")
+        root.resolve("settings.gradle.kts").toFile().appendText("\ninclude(\"child\")\n")
+        root.resolve("child").toFile().mkdirs()
+        root.resolve("child/build.gradle.kts").toFile().writeText(
+            """
+            plugins {
+                id("org.redlance.graft")
+            }
+
+            group = "org.example"
+            version = "1.0.0"
+
+            graft {
+                modId = "childmod"
+                common {}
+                fabric {}
+
+                version("26.3") {
+                    fabric {
+                        loaderVersion = "0.20.1"
+                    }
+                }
+
+                version("26.2") {
+                    fabric {
+                        loaderVersion = "0.19.5"
+                    }
+                }
+
+                combine("merged") {
+                    fromVersion("26.3")
+                    publish("child-merged")
+                }
+            }
+            """.trimIndent()
+        )
+
+        val result = GradleRunner.create()
+            .withProjectDir(root.toFile())
+            .withPluginClasspath()
+            .withArguments("help")
+            .build()
+
+        assertTrue(result.output.contains("WARNING: artifactId set for publication 'merged' in project ':child'"), result.output)
+    }
+
+    @Test
+    fun `keeps Cloche's artifactId rule for publications other than combined JARs`(@TempDir root: Path) {
+        writePublishingProject(
+            root,
+            extraScript = """
+            configure<PublishingExtension> {
+                publications {
+                    register<MavenPublication>("custom") {
+                        artifactId = "other"
+                    }
+                }
+            }
+            """.trimIndent(),
+        )
+
+        val result = GradleRunner.create()
+            .withProjectDir(root.toFile())
+            .withPluginClasspath()
+            .withArguments("help")
+            .buildAndFail()
+
+        assertTrue(result.output.contains("artifactId 'other' set for publication 'custom'"), result.output)
+    }
+
+    private fun writePublishingProject(root: Path, extraScript: String) {
+        val sources = mapOf(
+            "src/main/java/org/example/Common.java" to "package org.example; class Common {}",
+            "src/fabric/java/org/example/FabricOnly.java" to "package org.example; class FabricOnly {}",
+            "src/26.3/common/java/org/example/V263.java" to "package org.example; class V263 {}",
+            "src/26.3/fabric/java/org/example/F263.java" to "package org.example; class F263 {}",
+            "src/26.2/common/java/org/example/V262.java" to "package org.example; class V262 {}",
+        )
+        for ((path, content) in sources) {
+            root.resolve(path).toFile().apply { parentFile.mkdirs() }.writeText(content)
+        }
+
+        root.resolve("settings.gradle.kts").toFile().writeText("""rootProject.name = "publish-test"""")
+        root.resolve("build.gradle.kts").toFile().writeText(
+            """
+            plugins {
+                id("org.redlance.graft")
+            }
+
+            group = "org.example"
+            version = "1.0.0"
+
+            graft {
+                modId = "demomod"
+                common {}
+                fabric {}
+
+                version("26.3") {
+                    fabric {
+                        loaderVersion = "0.20.1"
+                    }
+                }
+
+                version("26.2") {
+                    fabric {
+                        loaderVersion = "0.19.5"
+                    }
+                }
+
+                combine("mc263") {
+                    fromVersion("26.3")
+                    publish("demo-mc263") {
+                        pom {
+                            description = "Demo"
+                        }
+                    }
+                }
+            }
+
+            $extraScript
+
+            val publication = graft.combined("mc263").publication!!.get()
+
+            tasks.register("verifyPublication") {
+                val artifacts = publication.artifacts.map { "${'$'}{it.classifier ?: ""}:${'$'}{it.extension}" }.sorted()
+                val description = publication.pom.description.get()
+                doLast {
+                    println("ARTIFACT_ID=" + publication.artifactId)
+                    println("ARTIFACTS=" + artifacts)
+                    println("DESCRIPTION=" + description)
+                }
+            }
+            """.trimIndent()
+        )
+    }
+
     private fun createZip(file: java.io.File, entries: Map<String, String>): java.io.File {
         java.util.zip.ZipOutputStream(file.outputStream()).use { zos ->
             for ((name, content) in entries) {

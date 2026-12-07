@@ -5,6 +5,7 @@ import earth.terrarium.cloche.api.target.FabricTarget
 import earth.terrarium.cloche.api.target.MinecraftTarget
 import earth.terrarium.cloche.api.target.NeoforgeTarget
 import org.gradle.api.Action
+import org.gradle.api.NamedDomainObjectProvider
 import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.artifacts.Configuration
@@ -14,7 +15,12 @@ import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.MapProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
+import org.gradle.api.publish.PublishingExtension
+import org.gradle.api.publish.maven.MavenPublication
+import org.gradle.api.publish.maven.plugins.MavenPublishPlugin
 import org.gradle.api.tasks.TaskProvider
+import org.gradle.api.tasks.bundling.Jar
+import org.gradle.kotlin.dsl.getByType
 import org.gradle.kotlin.dsl.register
 import org.redlance.graft.tasks.ConflictMode
 import org.redlance.graft.tasks.GraftMergeMetadataTask
@@ -31,6 +37,8 @@ class CombinedJarHandle internal constructor(
     val mergeMetadataTask: TaskProvider<GraftMergeMetadataTask>,
     val shadowTask: TaskProvider<ShadowJar>,
     val output: Provider<RegularFile>,
+    /** The Maven publication registered by [CombineSpec.publish], or null when the JAR isn't published. */
+    val publication: NamedDomainObjectProvider<MavenPublication>?,
 )
 
 /**
@@ -58,6 +66,9 @@ abstract class CombineSpec @Inject constructor(
     private val bundleConfigs = mutableListOf<Configuration>()
     private val shadowActions = mutableListOf<Action<ShadowJar>>()
     private var optimizeConfigure: Action<Task>? = null
+    private var publishing: Publishing? = null
+
+    private class Publishing(val artifactId: String, val configure: Action<MavenPublication>)
 
     init {
         archiveBaseName.convention("${project.name}-$name")
@@ -143,6 +154,17 @@ abstract class CombineSpec @Inject constructor(
         optimizeEnabled.set(true)
         optimizeConfigure = action
     }
+
+    /**
+     * Publishes the combined JAR, with a sources JAR of the selected targets, as the Maven publication named after this
+     * block under [artifactId]. It goes to the project's `publishing.repositories`; [configure] customizes it (e.g. `pom`).
+     */
+    fun publish(artifactId: String, configure: Action<MavenPublication>) {
+        check(publishing == null) { "graft.combine(\"$name\") is already published as '${publishing?.artifactId}'" }
+        publishing = Publishing(artifactId, configure)
+    }
+
+    fun publish(artifactId: String) = publish(artifactId) {}
 
     internal fun register(): CombinedJarHandle {
         require(selectedTargets.isNotEmpty()) {
@@ -301,6 +323,39 @@ abstract class CombineSpec @Inject constructor(
             mergeMetadataTask = mergeMetadataTask,
             shadowTask = shadowTask,
             output = finalOutput,
+            publication = publishing?.let { registerPublication(it, pascal, finalOutput) },
         )
+    }
+
+    private fun registerPublication(
+        publishing: Publishing,
+        pascal: String,
+        jar: Provider<RegularFile>,
+    ): NamedDomainObjectProvider<MavenPublication> {
+        project.pluginManager.apply(MavenPublishPlugin::class.java)
+
+        val sourcesTask = project.tasks.register<Jar>("sourcesJar$pascal") {
+            group = "build"
+            description = "Assembles the sources of combined JAR '${this@CombineSpec.name}'."
+            archiveBaseName.set(this@CombineSpec.archiveBaseName)
+            archiveClassifier.set("sources")
+            duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+
+            // Each target's layers, then the target, in the order shadowJar takes the targets' JARs
+            for (target in selectedTargets) {
+                for (common in extension.cloche.commonTargets) {
+                    from(common.dependents.map { if (target in it) common.sourceSet.allSource else emptyList<Any>() })
+                }
+                from(target.sourceSet.allSource)
+            }
+        }
+
+        extension.exemptFromArtifactIdCheck(name)
+        return project.extensions.getByType<PublishingExtension>().publications.register(name, MavenPublication::class.java) {
+            artifactId = publishing.artifactId
+            artifact(jar)
+            artifact(sourcesTask)
+            publishing.configure.execute(this)
+        }
     }
 }

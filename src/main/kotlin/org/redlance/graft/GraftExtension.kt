@@ -5,6 +5,7 @@ import earth.terrarium.cloche.api.target.CommonTarget
 import earth.terrarium.cloche.api.target.MinecraftTarget
 import earth.terrarium.cloche.api.target.compilation.ClocheDependencyHandler
 import org.gradle.api.Action
+import org.gradle.api.InvalidUserCodeException
 import org.gradle.api.Project
 import org.gradle.api.artifacts.ModuleDependency
 import org.gradle.api.artifacts.ProjectDependency
@@ -12,12 +13,17 @@ import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.plugins.JavaPluginExtension
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
+import org.gradle.api.publish.PublishingExtension
+import org.gradle.api.publish.maven.MavenPublication
 import org.gradle.api.tasks.SourceSet
 import org.gradle.api.tasks.testing.Test
+import org.gradle.kotlin.dsl.findByType
 import org.gradle.kotlin.dsl.getByType
 import org.gradle.kotlin.dsl.named
 import org.gradle.kotlin.dsl.withType
 import javax.inject.Inject
+
+private const val CLOCHE_ARTIFACT_ID_FLAG = "earth.terrarium.cloche.allow-maven-artifact-id"
 
 /**
  * Root DSL extension (`graft { ... }`) for ergonomic Variant B 2D Cloche projects,
@@ -53,6 +59,7 @@ abstract class GraftExtension @Inject constructor(
     private val leafTargetsByLoader = linkedMapOf<String, MutableList<MinecraftTarget>>()
     private val leafTargetsByName = linkedMapOf<String, MinecraftTarget>()
     private val combinedHandles = linkedMapOf<String, CombinedJarHandle>()
+    internal val combinedPublications = linkedSetOf<String>()
 
     init {
         staticMetadata.convention(true)
@@ -267,6 +274,41 @@ abstract class GraftExtension @Inject constructor(
                 if (targetCfg != null && bucketCfg != null && targetCfg !== bucketCfg) {
                     targetCfg.extendsFrom(bucketCfg)
                 }
+            }
+        }
+    }
+
+    /**
+     * Cloche throws for every Maven publication whose artifactId isn't its project's name, because it names the
+     * capabilities of `components["java"]` after the project. A combined JAR has no such capabilities, so Graft opts in
+     * to Cloche's flag and keeps the rule itself in every Cloche project the flag reaches, subprojects included since
+     * they inherit it. A flag the build sets itself is left to Cloche.
+     */
+    internal fun exemptFromArtifactIdCheck(publication: String) {
+        combinedPublications.add(publication)
+        // Set by the build, or by the Graft of a parent project whose check covers this one
+        if (project.findProperty(CLOCHE_ARTIFACT_ID_FLAG) != null) return
+
+        project.extensions.extraProperties[CLOCHE_ARTIFACT_ID_FLAG] = true
+        project.gradle.projectsEvaluated { project.allprojects.forEach(::requireProjectArtifactIds) }
+    }
+
+    private fun requireProjectArtifactIds(target: Project) {
+        // A project that sets the flag itself, or sits under one that does, leaves the rule to Cloche
+        val setByBuild = generateSequence(target) { it.parent }
+            .takeWhile { it !== project }
+            .any { it.extensions.extraProperties.has(CLOCHE_ARTIFACT_ID_FLAG) }
+        if (setByBuild || target.extensions.findByType<ClocheExtension>() == null) return
+        val publishing = target.extensions.findByType<PublishingExtension>() ?: return
+        val exempt = target.extensions.findByType<GraftExtension>()?.combinedPublications.orEmpty()
+
+        publishing.publications.withType<MavenPublication>().forEach {
+            if (it.name !in exempt && it.artifactId != target.name) {
+                throw InvalidUserCodeException(
+                    "artifactId '${it.artifactId}' set for publication '${it.name}' in $target. Cloche names the " +
+                        "capabilities of components[\"java\"] after the project; publish a combined JAR under another " +
+                        "artifactId with graft.combine(...) { publish(...) } instead.",
+                )
             }
         }
     }

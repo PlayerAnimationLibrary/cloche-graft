@@ -29,6 +29,7 @@ Ergonomic helper Gradle plugin for [Terrarium Cloche](https://github.com/terrari
   - ASM bytecode & mixin config validation (`GraftValidateClassesTask`) to catch binary-incompatible duplicate `.class` files, conflicting `*.mixins.json` contents, and version-specific `*.mixins.json` configs missing an `IMixinConfigPlugin` (`"plugin"`).
   - Smart metadata merger (`GraftMergeMetadataTask`) for `fabric.mod.json`, `META-INF/neoforge.mods.toml`, `META-INF/jarjar/metadata.json` (`jarjar/` → `jars/`), deduplicated `META-INF/services/**`, Access Wideners, and Access Transformers.
   - Optional automatic [Machete](https://repo.redlance.org/public) (`OptimizeJarsTask`) integration when `org.redlance.dima_dencep.gradle.machete` is applied.
+  - `publish("<artifactId>")` publishes the combined JAR, with a sources JAR of the selected targets, as its own Maven publication under any artifactId; Graft keeps Cloche's artifactId rule for every other publication.
 - **`vanillaLibrary { ... }`** mode for shared Minecraft libraries (single-target Fabric without `fabric.mod.json`, exposing a clean loader/version-agnostic `libraryElements` variant without `fabric-loader`).
 
 ## Usage
