@@ -438,6 +438,106 @@ class GraftPluginFunctionalTest {
         assertTrue(result.output.contains("artifactId 'other' set for publication 'custom'"), result.output)
     }
 
+    @Test
+    fun `schedules Fabric prepareRun with unbuilt project dependency and keeps loader deps out of POM`(@TempDir root: Path) {
+        root.resolve("settings.gradle.kts").toFile().writeText(
+            """
+            rootProject.name = "graft-clean-test"
+            include("core", "mod")
+            """.trimIndent()
+        )
+        root.resolve("build.gradle.kts").toFile().writeText(
+            """
+            allprojects {
+                group = "org.example"
+                version = "1.0.0"
+            }
+            """.trimIndent()
+        )
+
+        root.resolve("core/src/main/java/org/example").toFile().mkdirs()
+        root.resolve("core/src/main/java/org/example/CoreApi.java").toFile()
+            .writeText("package org.example; public class CoreApi {}")
+        root.resolve("core/build.gradle.kts").toFile().writeText("plugins { `java-library` }")
+
+        root.resolve("mod/src/main/java/org/example").toFile().mkdirs()
+        root.resolve("mod/src/main/java/org/example/ModMain.java").toFile()
+            .writeText("package org.example; public class ModMain { CoreApi api; }")
+        root.resolve("mod/build.gradle.kts").toFile().writeText(
+            """
+            plugins {
+                id("org.redlance.graft")
+                `maven-publish`
+            }
+
+            graft {
+                modId = "demomod"
+
+                common {
+                    dependencies {
+                        api(project(":core"))
+                    }
+                }
+
+                fabric {}
+                neoforge {}
+
+                version("26.3") {
+                    fabric {
+                        loaderVersion = "0.20.1"
+                        fabricApi = "0.160.5"
+                    }
+                    neoforge {
+                        loaderVersion = "26.3.0.118"
+                    }
+                }
+
+                version("26.2") {
+                    fabric {
+                        loaderVersion = "0.19.5"
+                        fabricApi = "0.160.0"
+                    }
+                    neoforge {
+                        loaderVersion = "26.2.0.88"
+                    }
+                }
+            }
+
+            publishing {
+                publications {
+                    register<MavenPublication>("mod") {
+                        from(components["java"])
+                    }
+                }
+            }
+            """.trimIndent()
+        )
+
+        val dryRun = GradleRunner.create()
+            .withProjectDir(root.toFile())
+            .withPluginClasspath()
+            .withArguments(":mod:prepareRun263FabricClient", "--dry-run", "--stacktrace")
+            .build()
+
+        assertTrue(dryRun.output.contains(":core:jar SKIPPED"), dryRun.output)
+        assertTrue(dryRun.output.contains(":mod:write263FabricRemapClasspath SKIPPED"), dryRun.output)
+        assertTrue(dryRun.output.contains(":mod:extract263FabricNatives SKIPPED"), dryRun.output)
+        assertTrue(dryRun.output.contains(":mod:prepareRun263FabricClient SKIPPED"), dryRun.output)
+
+        val pomRun = GradleRunner.create()
+            .withProjectDir(root.toFile())
+            .withPluginClasspath()
+            .withArguments(":mod:generatePomFileForModPublication", "--stacktrace")
+            .build()
+
+        assertEquals(TaskOutcome.SUCCESS, pomRun.task(":mod:generatePomFileForModPublication")?.outcome)
+        val pom = root.resolve("mod/build/publications/mod/pom-default.xml").toFile().readText()
+        assertTrue(pom.contains("<artifactId>core</artifactId>"), pom)
+        assertTrue(!pom.contains("fabric-loader"), pom)
+        assertTrue(!pom.contains("fabric-api"), pom)
+        assertTrue(!pom.contains("neoforge"), pom)
+    }
+
     private fun writePublishingProject(root: Path, extraScript: String) {
         val sources = mapOf(
             "src/main/java/org/example/Common.java" to "package org.example; class Common {}",

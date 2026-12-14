@@ -235,7 +235,11 @@ abstract class FabricVersionTargetSpec @Inject constructor(
         }
         if (fabricApi.isPresent) {
             target.dependencies {
-                fabricApi(fabricApi)
+                modLocalImplementation.add(
+                    fabricApi.zip(target.minecraftVersion) { api, mc ->
+                        dependencyFactory.create("net.fabricmc.fabric-api", "fabric-api", "$api+$mc")
+                    },
+                )
             }
         }
         depActions.forEach { target.dependencies(it) }
